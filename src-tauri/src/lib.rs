@@ -211,6 +211,7 @@ fn connect(state: State<AppState>, profile_id: String, _allow_lan: bool) -> Resu
         let adult = state.db.get_setting("block_adult").as_deref() == Some("true");
         dns::blocker_dns(ads, trackers, malware, gambling, social, adult)
     };
+    let has_content_blocker = blocker.is_some();
     let dns_target = blocker.or_else(|| {
         if state.db.get_setting("dns_auto_protect").as_deref() == Some("true") {
             Some("1.1.1.1".to_string())
@@ -219,7 +220,7 @@ fn connect(state: State<AppState>, profile_id: String, _allow_lan: bool) -> Resu
         }
     });
     if let Some(dns_server) = dns_target {
-        match dns::protect_cascading(&dns_server) {
+        match dns::protect_cascading(&dns_server, has_content_blocker) {
             Ok(level) => eprintln!("[DNS] protection active: {:?}", level),
             Err(e) => eprintln!("[DNS] cascading protection failed: {}", e),
         }
@@ -974,7 +975,7 @@ pub fn run() {
             active_profile_id: Mutex::new(None),
         })
         .setup(|app| {
-            let label = MenuItem::with_id(app, "label", "Bullet VPN v3.2.1", false, None::<&str>)?;
+            let label = MenuItem::with_id(app, "label", "Bullet VPN v3.2.2", false, None::<&str>)?;
             let show = MenuItem::with_id(app, "show", "Mostrar", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&label, &show, &quit])?;

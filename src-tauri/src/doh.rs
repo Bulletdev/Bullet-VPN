@@ -123,16 +123,23 @@ fn doh_query(query: &[u8]) -> Option<Vec<u8>> {
 
 // ── Detection ──────────────────────────────────────────────────────
 
+fn dns_resolves(domain: &str) -> bool {
+    Command::new("timeout")
+        .args(["2", "getent", "ahostsv4", domain])
+        .output()
+        .map(|o| o.status.success() && !o.stdout.is_empty())
+        .unwrap_or(false)
+}
+
 pub fn test_dns_works() -> bool {
-    let resolves = |domain: &str| -> bool {
-        Command::new("timeout")
-            .args(["2", "getent", "ahostsv4", domain])
-            .output()
-            .map(|o| o.status.success() && !o.stdout.is_empty())
-            .unwrap_or(false)
-    };
-    // Test both a safe domain and one commonly blocked by Brazilian ISPs
-    resolves("cloudflare.com") && resolves("mullvad.net")
+    dns_resolves("cloudflare.com")
+}
+
+/// Also tests a domain commonly blocked by Brazilian ISPs.
+/// Only use when no content-blocker DNS is active (blocker DNS may
+/// legitimately block these domains, causing false negatives).
+pub fn test_dns_works_strict() -> bool {
+    dns_resolves("cloudflare.com") && dns_resolves("mullvad.net")
 }
 
 pub fn flush_dns_cache() {

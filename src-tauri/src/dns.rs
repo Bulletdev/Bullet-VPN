@@ -326,14 +326,25 @@ fn restore_doh_redirect() {
     );
 }
 
-/// Cascading DNS protection: iptables -> DoH proxy -> systemd-resolved DoT
-pub fn protect_cascading(dns_server: &str) -> Result<DnsProtectionLevel, String> {
+/// Cascading DNS protection: iptables -> DoH proxy -> systemd-resolved DoT.
+/// When `has_content_blocker` is true, uses a basic DNS test so the blocker
+/// DNS's own block list doesn't trigger false cascade escalation.
+pub fn protect_cascading(
+    dns_server: &str,
+    has_content_blocker: bool,
+) -> Result<DnsProtectionLevel, String> {
+    let dns_ok = if has_content_blocker {
+        doh::test_dns_works
+    } else {
+        doh::test_dns_works_strict
+    };
+
     // Level 1: standard iptables DNAT
     eprintln!("[DNS] Level 1: iptables DNAT to {}", dns_server);
     if protect(dns_server).is_ok() {
         doh::flush_dns_cache();
         std::thread::sleep(std::time::Duration::from_millis(300));
-        if doh::test_dns_works() {
+        if dns_ok() {
             eprintln!("[DNS] Level 1 OK");
             save_level(DnsProtectionLevel::Iptables);
             return Ok(DnsProtectionLevel::Iptables);
@@ -348,7 +359,7 @@ pub fn protect_cascading(dns_server: &str) -> Result<DnsProtectionLevel, String>
         if protect_doh_redirect().is_ok() {
             doh::flush_dns_cache();
             std::thread::sleep(std::time::Duration::from_millis(500));
-            if doh::test_dns_works() {
+            if dns_ok() {
                 eprintln!("[DNS] Level 2 OK");
                 save_level(DnsProtectionLevel::DohProxy);
                 return Ok(DnsProtectionLevel::DohProxy);
@@ -377,7 +388,7 @@ pub fn protect_cascading(dns_server: &str) -> Result<DnsProtectionLevel, String>
 
     doh::flush_dns_cache();
     std::thread::sleep(std::time::Duration::from_millis(500));
-    eprintln!("[DNS] Level 3 dns_works={}", doh::test_dns_works());
+    eprintln!("[DNS] Level 3 dns_works={}", dns_ok());
 
     save_level(DnsProtectionLevel::SystemResolved);
     Ok(DnsProtectionLevel::SystemResolved)
