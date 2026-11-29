@@ -111,7 +111,7 @@ fn generate_keypair() -> Keypair {
     use base64::Engine;
     use x25519_dalek::{PublicKey, StaticSecret};
 
-    let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let secret = StaticSecret::random_from_rng(&mut rand::rng());
     let public = PublicKey::from(&secret);
 
     let encoder = base64::engine::general_purpose::STANDARD;
