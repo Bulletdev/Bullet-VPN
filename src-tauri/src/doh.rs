@@ -124,13 +124,15 @@ fn doh_query(query: &[u8]) -> Option<Vec<u8>> {
 // ── Detection ──────────────────────────────────────────────────────
 
 pub fn test_dns_works() -> bool {
-    let output = Command::new("timeout")
-        .args(["2", "getent", "ahostsv4", "cloudflare.com"])
-        .output();
-    match output {
-        Ok(o) => o.status.success() && !o.stdout.is_empty(),
-        Err(_) => false,
-    }
+    let resolves = |domain: &str| -> bool {
+        Command::new("timeout")
+            .args(["2", "getent", "ahostsv4", domain])
+            .output()
+            .map(|o| o.status.success() && !o.stdout.is_empty())
+            .unwrap_or(false)
+    };
+    // Test both a safe domain and one commonly blocked by Brazilian ISPs
+    resolves("cloudflare.com") && resolves("mullvad.net")
 }
 
 pub fn flush_dns_cache() {
