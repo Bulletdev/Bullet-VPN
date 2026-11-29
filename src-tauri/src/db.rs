@@ -85,6 +85,16 @@ impl Database {
             .ok();
         }
 
+        let has_auto_start: bool = conn
+            .prepare("SELECT auto_start FROM ssh_tunnels LIMIT 0")
+            .is_ok();
+        if !has_auto_start {
+            conn.execute_batch(
+                "ALTER TABLE ssh_tunnels ADD COLUMN auto_start INTEGER NOT NULL DEFAULT 0;",
+            )
+            .ok();
+        }
+
         // migrate: add multihop/obfuscation columns if missing
         let has_multihop: bool = conn
             .prepare("SELECT multihop FROM profiles LIMIT 0")
@@ -341,7 +351,7 @@ impl Database {
         let conn = self.conn();
         let mut stmt = match conn.prepare(
             "SELECT id, name, tunnel_type, local_port, remote_host, remote_port,
-                    ssh_host, ssh_user, ssh_key, profile_id
+                    ssh_host, ssh_user, ssh_key, profile_id, auto_start
              FROM ssh_tunnels ORDER BY name",
         ) {
             Ok(s) => s,
@@ -360,27 +370,31 @@ impl Database {
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
                 row.get::<_, String>(9)?,
+                row.get::<_, i64>(10).unwrap_or(0),
             ))
         })
         .ok()
         .map(|rows| {
             rows.filter_map(|r| r.ok())
-                .map(|(id, name, tt, lp, rh, rp, sh, su, sk, pid)| SshTunnel {
-                    id,
-                    name,
-                    tunnel_type: match tt.as_str() {
-                        "remote" => TunnelType::Remote,
-                        "dynamic" => TunnelType::Dynamic,
-                        _ => TunnelType::Local,
+                .map(
+                    |(id, name, tt, lp, rh, rp, sh, su, sk, pid, auto_s)| SshTunnel {
+                        id,
+                        name,
+                        tunnel_type: match tt.as_str() {
+                            "remote" => TunnelType::Remote,
+                            "dynamic" => TunnelType::Dynamic,
+                            _ => TunnelType::Local,
+                        },
+                        local_port: lp as u16,
+                        remote_host: rh,
+                        remote_port: rp as u16,
+                        ssh_host: sh,
+                        ssh_user: su,
+                        ssh_key: sk,
+                        profile_id: pid,
+                        auto_start: auto_s != 0,
                     },
-                    local_port: lp as u16,
-                    remote_host: rh,
-                    remote_port: rp as u16,
-                    ssh_host: sh,
-                    ssh_user: su,
-                    ssh_key: sk,
-                    profile_id: pid,
-                })
+                )
                 .collect()
         })
         .unwrap_or_default()
@@ -400,8 +414,8 @@ impl Database {
             .execute(
                 "INSERT OR REPLACE INTO ssh_tunnels
                  (id, name, tunnel_type, local_port, remote_host, remote_port,
-                  ssh_host, ssh_user, ssh_key, profile_id)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                  ssh_host, ssh_user, ssh_key, profile_id, auto_start)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 params![
                     tunnel.id,
                     tunnel.name,
@@ -413,6 +427,7 @@ impl Database {
                     tunnel.ssh_user,
                     tunnel.ssh_key,
                     tunnel.profile_id,
+                    if tunnel.auto_start { 1i64 } else { 0i64 },
                 ],
             )
             .map_err(|e| format!("save tunnel: {e}"))?;
@@ -431,7 +446,7 @@ impl Database {
         let conn = self.conn();
         let mut stmt = match conn.prepare(
             "SELECT id, name, tunnel_type, local_port, remote_host, remote_port,
-                    ssh_host, ssh_user, ssh_key, profile_id
+                    ssh_host, ssh_user, ssh_key, profile_id, auto_start
              FROM ssh_tunnels WHERE profile_id = ?1 ORDER BY name",
         ) {
             Ok(s) => s,
@@ -450,27 +465,31 @@ impl Database {
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
                 row.get::<_, String>(9)?,
+                row.get::<_, i64>(10).unwrap_or(0),
             ))
         })
         .ok()
         .map(|rows| {
             rows.filter_map(|r| r.ok())
-                .map(|(id, name, tt, lp, rh, rp, sh, su, sk, pid)| SshTunnel {
-                    id,
-                    name,
-                    tunnel_type: match tt.as_str() {
-                        "remote" => TunnelType::Remote,
-                        "dynamic" => TunnelType::Dynamic,
-                        _ => TunnelType::Local,
+                .map(
+                    |(id, name, tt, lp, rh, rp, sh, su, sk, pid, auto_s)| SshTunnel {
+                        id,
+                        name,
+                        tunnel_type: match tt.as_str() {
+                            "remote" => TunnelType::Remote,
+                            "dynamic" => TunnelType::Dynamic,
+                            _ => TunnelType::Local,
+                        },
+                        local_port: lp as u16,
+                        remote_host: rh,
+                        remote_port: rp as u16,
+                        ssh_host: sh,
+                        ssh_user: su,
+                        ssh_key: sk,
+                        profile_id: pid,
+                        auto_start: auto_s != 0,
                     },
-                    local_port: lp as u16,
-                    remote_host: rh,
-                    remote_port: rp as u16,
-                    ssh_host: sh,
-                    ssh_user: su,
-                    ssh_key: sk,
-                    profile_id: pid,
-                })
+                )
                 .collect()
         })
         .unwrap_or_default()

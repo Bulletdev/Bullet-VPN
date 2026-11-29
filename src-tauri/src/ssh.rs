@@ -27,6 +27,8 @@ pub struct SshTunnel {
     pub ssh_key: String,
     #[serde(default)]
     pub profile_id: String,
+    #[serde(default)]
+    pub auto_start: bool,
 }
 
 pub struct TunnelStore {

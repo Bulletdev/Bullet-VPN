@@ -1,6 +1,6 @@
 [package]
 name = "bullet-vpn"
-version = "3.1.1"
+version = "3.2.0"
 description = "Bullet VPN - Self-hosted VPN client"
 authors = ["Michael Douglas"]
 edition = "2021"
@@ -24,3 +24,4 @@ base64 = "0.22"
 rand = "0.8"
 rusqlite = { version = "0.43", features = ["bundled"] }
 aes-gcm = "0.10"
+flate2 = "1"

@@ -3,6 +3,8 @@ mod daita;
 mod db;
 mod diagnostics;
 mod dns;
+mod doh;
+pub mod hosts_blocker;
 mod killswitch;
 mod lockdown;
 mod obfuscation;
@@ -199,7 +201,7 @@ fn connect(state: State<AppState>, profile_id: String, _allow_lan: bool) -> Resu
         *ap = Some(profile_id.clone());
     }
 
-    // Apply DNS protection only if content blockers are enabled
+    // Apply cascading DNS protection (iptables -> DoH proxy -> systemd-resolved)
     let blocker = {
         let ads = state.db.get_setting("block_ads").as_deref() == Some("true");
         let trackers = state.db.get_setting("block_trackers").as_deref() == Some("true");
@@ -209,9 +211,17 @@ fn connect(state: State<AppState>, profile_id: String, _allow_lan: bool) -> Resu
         let adult = state.db.get_setting("block_adult").as_deref() == Some("true");
         dns::blocker_dns(ads, trackers, malware, gambling, social, adult)
     };
-    if let Some(dns_server) = blocker {
-        if let Err(e) = dns::protect(&dns_server) {
-            eprintln!("[DNS] failed to enable DNS protection: {}", e);
+    let dns_target = blocker.or_else(|| {
+        if state.db.get_setting("dns_auto_protect").as_deref() == Some("true") {
+            Some("1.1.1.1".to_string())
+        } else {
+            None
+        }
+    });
+    if let Some(dns_server) = dns_target {
+        match dns::protect_cascading(&dns_server) {
+            Ok(level) => eprintln!("[DNS] protection active: {:?}", level),
+            Err(e) => eprintln!("[DNS] cascading protection failed: {}", e),
         }
     }
 
@@ -271,9 +281,7 @@ fn disconnect(state: State<AppState>) -> Result<(), String> {
     if killswitch::is_active() {
         let _ = killswitch::disable();
     }
-    if dns::is_active() {
-        let _ = dns::restore();
-    }
+    let _ = dns::restore_cascading();
     if split_tunnel::is_active() {
         let _ = split_tunnel::teardown();
     }
@@ -434,6 +442,23 @@ fn check_dns_leak() -> Result<Vec<String>, String> {
     dns::check_leak()
 }
 
+// ── DNS cascade commands ──────────────────────────────────────────
+
+#[tauri::command]
+fn check_dns_blocking() -> doh::DnsBlockingStatus {
+    doh::detect_blocking()
+}
+
+#[tauri::command]
+fn get_dns_protection_level() -> String {
+    match dns::protection_level() {
+        dns::DnsProtectionLevel::None => "none".to_string(),
+        dns::DnsProtectionLevel::Iptables => "iptables".to_string(),
+        dns::DnsProtectionLevel::DohProxy => "doh_proxy".to_string(),
+        dns::DnsProtectionLevel::SystemResolved => "system_resolved".to_string(),
+    }
+}
+
 // ── Content blocker commands ───────────────────────────────────────
 
 #[tauri::command]
@@ -473,7 +498,40 @@ fn save_blocker_settings(
         ("block_social", b(block_social)),
         ("block_adult", b(block_adult)),
     ])?;
+    if block_gambling {
+        let local_list = include_str!("../blocklists/gambling-br.txt");
+        if let Err(e) = hosts_blocker::enable(local_list) {
+            eprintln!("[HOSTS] failed to enable gambling blocklist: {}", e);
+        }
+    } else {
+        if let Err(e) = hosts_blocker::disable() {
+            eprintln!("[HOSTS] failed to disable gambling blocklist: {}", e);
+        }
+    }
+
     Ok(())
+}
+
+#[tauri::command]
+fn gambling_blocklist_enable() -> Result<usize, String> {
+    let local_list = include_str!("../blocklists/gambling-br.txt");
+    hosts_blocker::enable(local_list)
+}
+
+#[tauri::command]
+fn gambling_blocklist_disable() -> Result<(), String> {
+    hosts_blocker::disable()
+}
+
+#[tauri::command]
+fn gambling_blocklist_status() -> hosts_blocker::BlocklistStatus {
+    hosts_blocker::status()
+}
+
+#[tauri::command]
+fn gambling_blocklist_update() -> Result<usize, String> {
+    let local_list = include_str!("../blocklists/gambling-br.txt");
+    hosts_blocker::update(local_list)
 }
 
 // ── Process list for split tunnel ──────────────────────────────────
@@ -892,9 +950,7 @@ pub fn run() {
     if killswitch::is_active() {
         let _ = killswitch::disable();
     }
-    if dns::is_active() {
-        let _ = dns::restore();
-    }
+    let _ = dns::restore_cascading();
     if split_tunnel::is_active() {
         let _ = split_tunnel::teardown();
     }
@@ -918,7 +974,7 @@ pub fn run() {
             active_profile_id: Mutex::new(None),
         })
         .setup(|app| {
-            let label = MenuItem::with_id(app, "label", "Bullet VPN v3.0.0", false, None::<&str>)?;
+            let label = MenuItem::with_id(app, "label", "Bullet VPN v3.2.0", false, None::<&str>)?;
             let show = MenuItem::with_id(app, "show", "Mostrar", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&label, &show, &quit])?;
@@ -1013,6 +1069,8 @@ pub fn run() {
             disable_dns_protection,
             dns_protection_status,
             check_dns_leak,
+            check_dns_blocking,
+            get_dns_protection_level,
             list_ssh_tunnels,
             add_ssh_tunnel,
             remove_ssh_tunnel,
@@ -1041,6 +1099,10 @@ pub fn run() {
             obfuscation_status,
             get_blocker_dns,
             save_blocker_settings,
+            gambling_blocklist_enable,
+            gambling_blocklist_disable,
+            gambling_blocklist_status,
+            gambling_blocklist_update,
             enable_daita,
             disable_daita,
             daita_status,
