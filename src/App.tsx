@@ -584,6 +584,9 @@ function App() {
   const [importText, setImportText] = useState("");
   const [form, setForm] = useState(EMPTY_PROFILE);
   const fallbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tunnelStateRef = useRef(tunnelState);
+  tunnelStateRef.current = tunnelState;
+  const pingRunningRef = useRef(false);
 
   // Security state
   const [killswitchOn, setKillswitchOn] = useState(false);
@@ -644,13 +647,14 @@ function App() {
     try {
       const result = await invoke<Profile[]>("list_profiles");
       setProfiles(result);
-      if (result.length > 0 && !selectedProfile) {
-        setSelectedProfile(result[0].id);
-      }
+      setSelectedProfile((prev) => {
+        if (prev) return prev;
+        return result.length > 0 ? result[0].id : prev;
+      });
     } catch (e) {
       addLog(t("logLoadProfilesError", { error: String(e) }));
     }
-  }, [selectedProfile, addLog, t]);
+  }, [addLog, t]);
 
   const loadSshTunnels = useCallback(async () => {
     try {
@@ -684,46 +688,58 @@ function App() {
   }, []);
 
   const pingProfiles = useCallback(async () => {
-    await Promise.all(profiles.map(async (p) => {
-      try {
-        const ms = await invoke<number>("ping_profile_endpoint", { endpoint: p.endpoint });
-        setProfileLatency((prev) => ({ ...prev, [p.id]: ms }));
-      } catch {
-        setProfileLatency((prev) => ({ ...prev, [p.id]: null }));
-      }
-    }));
+    if (pingRunningRef.current) return;
+    pingRunningRef.current = true;
+    try {
+      await Promise.all(profiles.map(async (p) => {
+        try {
+          const ms = await invoke<number>("ping_profile_endpoint", { endpoint: p.endpoint });
+          setProfileLatency((prev) => ({ ...prev, [p.id]: ms }));
+        } catch {
+          setProfileLatency((prev) => ({ ...prev, [p.id]: null }));
+        }
+      }));
+    } finally {
+      pingRunningRef.current = false;
+    }
   }, [profiles]);
 
   const checkStatus = useCallback(async () => {
     try {
       const result = await invoke<ConnectionStatus | null>("get_status");
       if (result) {
-        setWgStatus(result);
-        if (tunnelState === "connecting") {
+        setWgStatus((prev) => {
+          if (prev && prev.connected === result.connected
+              && prev.transfer_rx === result.transfer_rx
+              && prev.transfer_tx === result.transfer_tx
+              && prev.endpoint === result.endpoint) {
+            return prev;
+          }
+          return result;
+        });
+        const ts = tunnelStateRef.current;
+        if (ts === "connecting") {
           if (fallbackTimer.current) clearTimeout(fallbackTimer.current);
           setTunnelState("connected");
           addLog(t("logTunnelActive"));
-        } else if (tunnelState !== "disconnecting") {
+        } else if (ts !== "disconnecting") {
           setTunnelState("connected");
         }
-        invoke<string>("get_dns_protection_level").then(setDnsLevel).catch((e) => {
-          console.debug("dns level query failed:", e);
-        });
       } else {
         setWgStatus(null);
-        if (tunnelState === "connected") {
+        if (tunnelStateRef.current === "connected") {
           setTunnelState("disconnected");
           addLog(t("logTunnelDown"));
         }
         setDnsLevel("none");
       }
     } catch {
-      if (tunnelState === "connected") {
+      if (tunnelStateRef.current === "connected") {
         setWgStatus(null);
         setTunnelState("disconnected");
       }
     }
-  }, [tunnelState, addLog, t]);
+  }, [addLog, t]);
 
   useEffect(() => {
     Promise.all([
@@ -774,6 +790,17 @@ function App() {
     const interval = setInterval(checkStatus, 2000);
     return () => clearInterval(interval);
   }, [checkStatus]);
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      if (tunnelStateRef.current === "connected") {
+        invoke<string>("get_dns_protection_level").then(setDnsLevel).catch((e) => {
+          console.debug("dns level query failed:", e);
+        });
+      }
+    }, 10000);
+    return () => clearInterval(interval);
+  }, []);
 
   useEffect(() => {
     if (profiles.length === 0) return;
