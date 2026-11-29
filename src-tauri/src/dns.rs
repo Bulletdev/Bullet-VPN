@@ -1,7 +1,53 @@
+use crate::doh;
 use crate::permissions;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+
+// ── Protection level tracking ──────────────────────────────────────
+
+#[derive(Debug, serde::Serialize, Clone, Copy, PartialEq)]
+pub enum DnsProtectionLevel {
+    None,
+    Iptables,
+    DohProxy,
+    SystemResolved,
+}
+
+fn level_marker_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_default()
+        .join("bullet-vpn")
+        .join(".dns-level")
+}
+
+pub fn protection_level() -> DnsProtectionLevel {
+    match fs::read_to_string(level_marker_path())
+        .unwrap_or_default()
+        .trim()
+    {
+        "iptables" => DnsProtectionLevel::Iptables,
+        "doh_proxy" => DnsProtectionLevel::DohProxy,
+        "system_resolved" => DnsProtectionLevel::SystemResolved,
+        _ => DnsProtectionLevel::None,
+    }
+}
+
+fn save_level(level: DnsProtectionLevel) {
+    let s = match level {
+        DnsProtectionLevel::None => "",
+        DnsProtectionLevel::Iptables => "iptables",
+        DnsProtectionLevel::DohProxy => "doh_proxy",
+        DnsProtectionLevel::SystemResolved => "system_resolved",
+    };
+    let path = level_marker_path();
+    let _ = fs::create_dir_all(path.parent().unwrap());
+    if s.is_empty() {
+        let _ = fs::remove_file(&path);
+    } else {
+        let _ = fs::write(&path, s);
+    }
+}
 
 fn marker_path() -> PathBuf {
     dirs::config_dir()
@@ -130,7 +176,7 @@ pub fn restore() -> Result<(), String> {
 /// DNS providers used:
 ///   - Ads/Trackers: AdGuard Default (94.140.14.14) - blocks ads + trackers
 ///   - Malware: Quad9 (9.9.9.9) - blocks malware/phishing domains
-///   - Gambling: CleanBrowsing Security (185.228.168.10) - blocks phishing + malware + mixed
+///   - Gambling: AdGuard Family (94.140.14.15) - blocks ads + adult + gambling
 ///   - Adult: CleanBrowsing Family (185.228.168.168) - blocks adult + mixed content
 ///   - Social: AdGuard Default (94.140.14.14) - blocks ads/trackers (social tracking)
 ///
@@ -159,7 +205,7 @@ pub fn blocker_dns(
     }
 
     if block_gambling {
-        return Some("185.228.168.10".to_string());
+        return Some("94.140.14.15".to_string());
     }
 
     if block_ads || block_trackers || block_social {
@@ -183,6 +229,197 @@ pub fn check_leak() -> Result<Vec<String>, String> {
         .collect();
 
     Ok(servers)
+}
+
+// ── Cascading DNS protection ───────────────────────────────────────
+
+fn protect_doh_redirect() -> Result<(), String> {
+    let p = permissions::priv_cmd();
+    run(
+        p,
+        &[
+            "iptables",
+            "-t",
+            "nat",
+            "-A",
+            "OUTPUT",
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "!",
+            "-d",
+            "127.0.0.0/8",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            "5353",
+        ],
+    )?;
+    run(
+        p,
+        &[
+            "iptables",
+            "-t",
+            "nat",
+            "-A",
+            "OUTPUT",
+            "-p",
+            "tcp",
+            "--dport",
+            "53",
+            "!",
+            "-d",
+            "127.0.0.0/8",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            "5353",
+        ],
+    )?;
+    Ok(())
+}
+
+fn restore_doh_redirect() {
+    let p = permissions::priv_cmd();
+    let _ = run(
+        p,
+        &[
+            "iptables",
+            "-t",
+            "nat",
+            "-D",
+            "OUTPUT",
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "!",
+            "-d",
+            "127.0.0.0/8",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            "5353",
+        ],
+    );
+    let _ = run(
+        p,
+        &[
+            "iptables",
+            "-t",
+            "nat",
+            "-D",
+            "OUTPUT",
+            "-p",
+            "tcp",
+            "--dport",
+            "53",
+            "!",
+            "-d",
+            "127.0.0.0/8",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            "5353",
+        ],
+    );
+}
+
+/// Cascading DNS protection: iptables -> DoH proxy -> systemd-resolved DoT
+pub fn protect_cascading(dns_server: &str) -> Result<DnsProtectionLevel, String> {
+    // Level 1: standard iptables DNAT
+    eprintln!("[DNS] Level 1: iptables DNAT to {}", dns_server);
+    if protect(dns_server).is_ok() {
+        doh::flush_dns_cache();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if doh::test_dns_works() {
+            eprintln!("[DNS] Level 1 OK");
+            save_level(DnsProtectionLevel::Iptables);
+            return Ok(DnsProtectionLevel::Iptables);
+        }
+        eprintln!("[DNS] Level 1 failed - DNS still blocked");
+        let _ = restore();
+    }
+
+    // Level 2: local DoH proxy + iptables REDIRECT
+    eprintln!("[DNS] Level 2: DoH proxy on 127.0.0.1:5353");
+    if doh::start_proxy().is_ok() {
+        if protect_doh_redirect().is_ok() {
+            doh::flush_dns_cache();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if doh::test_dns_works() {
+                eprintln!("[DNS] Level 2 OK");
+                save_level(DnsProtectionLevel::DohProxy);
+                return Ok(DnsProtectionLevel::DohProxy);
+            }
+            eprintln!("[DNS] Level 2 failed");
+            restore_doh_redirect();
+        }
+        doh::stop_proxy();
+    }
+
+    // Level 3: systemd-resolved DoT + resolv.conf
+    eprintln!("[DNS] Level 3: systemd-resolved DoT");
+    if let Err(e) = doh::enable_resolved_dot() {
+        eprintln!(
+            "[DNS] resolved DoT failed: {}, trying direct resolv.conf",
+            e
+        );
+    }
+    if let Err(e) = doh::force_resolv_conf("127.0.0.53") {
+        eprintln!(
+            "[DNS] resolv.conf 127.0.0.53 failed: {}, trying {}",
+            e, dns_server
+        );
+        let _ = doh::force_resolv_conf(dns_server);
+    }
+
+    doh::flush_dns_cache();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    eprintln!("[DNS] Level 3 dns_works={}", doh::test_dns_works());
+
+    save_level(DnsProtectionLevel::SystemResolved);
+    Ok(DnsProtectionLevel::SystemResolved)
+}
+
+/// Undo all DNS protection levels
+pub fn restore_cascading() -> Result<(), String> {
+    let level = protection_level();
+
+    match level {
+        DnsProtectionLevel::None => {}
+        DnsProtectionLevel::Iptables => {
+            let _ = restore();
+        }
+        DnsProtectionLevel::DohProxy => {
+            restore_doh_redirect();
+            doh::stop_proxy();
+        }
+        DnsProtectionLevel::SystemResolved => {
+            let _ = doh::restore_resolved();
+            let _ = doh::restore_resolv_conf();
+        }
+    }
+
+    // Clean up stale state from any level
+    if is_active() {
+        let _ = restore();
+    }
+    if doh::is_proxy_running() {
+        restore_doh_redirect();
+        doh::stop_proxy();
+    }
+    if doh::is_resolved_active() {
+        let _ = doh::restore_resolved();
+    }
+    if doh::has_resolv_backup() {
+        let _ = doh::restore_resolv_conf();
+    }
+
+    save_level(DnsProtectionLevel::None);
+    doh::flush_dns_cache();
+    Ok(())
 }
 
 fn run(priv_cmd: &str, args: &[&str]) -> Result<(), String> {

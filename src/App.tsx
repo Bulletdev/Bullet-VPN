@@ -66,6 +66,7 @@ interface SshTunnel {
   ssh_user: string;
   ssh_key: string;
   profile_id: string;
+  auto_start: boolean;
 }
 
 type TunnelState =
@@ -158,6 +159,7 @@ const translations: Record<Locale, Record<string, string>> = {
     sshHost: "SSH Host *",
     sshUser: "SSH User",
     sshKey: "SSH Key",
+    autoStartTunnel: "Iniciar com VPN",
     saveTunnel: "Salvar Tunnel",
     start: "Iniciar",
     stop: "Parar",
@@ -244,6 +246,8 @@ const translations: Record<Locale, Record<string, string>> = {
     blockTrackers: "Bloquear Rastreadores",
     blockMalware: "Bloquear Malware",
     blockGambling: "Bloquear Apostas",
+    gamblingDomains: "{count} dominios bloqueados",
+    gamblingUpdating: "Atualizando lista...",
     blockSocial: "Bloquear Redes Sociais",
     blockAdult: "Bloquear Adulto",
     contentBlockers: "Bloqueadores de Conteudo",
@@ -266,6 +270,13 @@ const translations: Record<Locale, Record<string, string>> = {
     presharedKeyHint: "Base64 - quantum-resistant",
     daitaLabel: "DAITA (anti traffic analysis)",
     daitaHint: "Envia trafego de preenchimento para dificultar analise de padroes. Consome ~5-15% a mais de banda.",
+    dnsAutoProtect: "Protecao DNS automatica",
+    dnsAutoProtectSub: "Detecta e corrige bloqueio DNS da operadora",
+    dnsLevelIptables: "iptables",
+    dnsLevelDoh: "DoH proxy",
+    dnsLevelResolved: "systemd DoT",
+    dnsLevelNone: "inativo",
+    dnsLevelLabel: "Nivel",
   },
   "en-US": {
     disconnected: "Disconnected",
@@ -343,6 +354,7 @@ const translations: Record<Locale, Record<string, string>> = {
     sshHost: "SSH Host *",
     sshUser: "SSH User",
     sshKey: "SSH Key",
+    autoStartTunnel: "Auto-start with VPN",
     saveTunnel: "Save Tunnel",
     start: "Start",
     stop: "Stop",
@@ -429,6 +441,8 @@ const translations: Record<Locale, Record<string, string>> = {
     blockTrackers: "Block Trackers",
     blockMalware: "Block Malware",
     blockGambling: "Block Gambling",
+    gamblingDomains: "{count} domains blocked",
+    gamblingUpdating: "Updating list...",
     blockSocial: "Block Social",
     blockAdult: "Block Adult",
     contentBlockers: "Content Blockers",
@@ -451,6 +465,13 @@ const translations: Record<Locale, Record<string, string>> = {
     presharedKeyHint: "Base64 - quantum-resistant",
     daitaLabel: "DAITA (anti traffic analysis)",
     daitaHint: "Sends padding traffic to disrupt pattern analysis. Uses ~5-15% extra bandwidth.",
+    dnsAutoProtect: "Auto DNS Protection",
+    dnsAutoProtectSub: "Detects and fixes ISP DNS blocking",
+    dnsLevelIptables: "iptables",
+    dnsLevelDoh: "DoH proxy",
+    dnsLevelResolved: "systemd DoT",
+    dnsLevelNone: "inactive",
+    dnsLevelLabel: "Level",
   },
 };
 
@@ -485,6 +506,7 @@ const EMPTY_SSH: Omit<SshTunnel, "id"> = {
   ssh_user: "root",
   ssh_key: "~/.ssh/id_ed25519",
   profile_id: "",
+  auto_start: false,
 };
 
 // ── Theme & i18n contexts ──────────────────────────────────────────
@@ -603,7 +625,10 @@ function App() {
   // Settings (persisted via backend)
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [diagnosticReport, setDiagnosticReport] = useState<string | null>(null);
+  const [gamblingDomainCount, setGamblingDomainCount] = useState<number>(0);
+  const [gamblingUpdating, setGamblingUpdating] = useState(false);
   const [profileLatency, setProfileLatency] = useState<Record<string, number | null>>({});
+  const [dnsLevel, setDnsLevel] = useState<string>("none");
 
   // ── Helpers ─────────────────────────────────────────────────────
 
@@ -643,12 +668,17 @@ function App() {
     "allow_lan", "lockdown_mode",
     "block_ads", "block_trackers", "block_malware",
     "block_gambling", "block_social", "block_adult",
+    "dns_auto_protect",
   ];
 
   const loadSettings = useCallback(async () => {
     try {
       const map = await invoke<Record<string, string>>("get_all_settings", { keys: SETTING_KEYS });
       setSettings((prev) => ({ ...prev, ...map }));
+      if (map.block_gambling === "true") {
+        const st = await invoke<{ active: boolean; domain_count: number; cache_age_hours: number | null }>("gambling_blocklist_status");
+        if (st.active) setGamblingDomainCount(st.domain_count);
+      }
     } catch { /* ignore */ }
   }, []);
 
@@ -675,12 +705,16 @@ function App() {
         } else if (tunnelState !== "disconnecting") {
           setTunnelState("connected");
         }
+        invoke<string>("get_dns_protection_level").then(setDnsLevel).catch((e) => {
+          console.debug("dns level query failed:", e);
+        });
       } else {
         setWgStatus(null);
         if (tunnelState === "connected") {
           setTunnelState("disconnected");
           addLog(t("logTunnelDown"));
         }
+        setDnsLevel("none");
       }
     } catch {
       if (tunnelState === "connected") {
@@ -781,6 +815,16 @@ function App() {
       setTunnelState("connected");
       addLog(t("logConnected"));
       await checkStatus();
+
+      for (const tun of sshTunnels.filter((t) => t.auto_start)) {
+        try {
+          const pid = await invoke<number>("start_ssh_tunnel", { tunnelId: tun.id });
+          setSshRunning((prev) => ({ ...prev, [tun.id]: true }));
+          addLog(`[SSH] Auto-started tunnel "${tun.name}" (PID ${pid})`);
+        } catch (e) {
+          addLog(`[SSH] Failed to auto-start "${tun.name}": ${e}`);
+        }
+      }
     } catch (e) {
       if (fallbackTimer.current) clearTimeout(fallbackTimer.current);
       const msg = String(e);
@@ -813,6 +857,14 @@ function App() {
     addLog(t("logDisconnecting"));
 
     try {
+      for (const tun of sshTunnels.filter((t) => t.auto_start)) {
+        try {
+          await invoke("stop_ssh_tunnel", { tunnelId: tun.id });
+          setSshRunning((prev) => ({ ...prev, [tun.id]: false }));
+          addLog(`[SSH] Auto-stopped tunnel "${tun.name}"`);
+        } catch { /* ignore */ }
+      }
+
       await invoke("disconnect");
       setTunnelState("disconnected");
       setWgStatus(null);
@@ -1531,7 +1583,7 @@ function App() {
                       <Toggle icon={<Lock className="w-3.5 h-3.5" />} label={t("killSwitch")} sublabel={t("killSwitchSub")} active={killswitchOn} onClick={toggleKillswitch} />
                       <div className="flex items-center gap-2">
                         <div className="flex-1">
-                          <Toggle icon={<Globe className="w-3.5 h-3.5" />} label={t("dnsProtection")} sublabel={t("dnsForcePrefix", { server: dnsServer })} active={dnsProtOn} onClick={toggleDnsProtection} />
+                          <Toggle icon={<Globe className="w-3.5 h-3.5" />} label={t("dnsProtection")} sublabel={dnsProtOn && dnsLevel !== "none" ? `${t("dnsLevelLabel")}: ${t(dnsLevel === "iptables" ? "dnsLevelIptables" : dnsLevel === "doh_proxy" ? "dnsLevelDoh" : dnsLevel === "system_resolved" ? "dnsLevelResolved" : "dnsLevelNone")}` : t("dnsForcePrefix", { server: dnsServer })} active={dnsProtOn} onClick={toggleDnsProtection} />
                         </div>
                         {!dnsProtOn && (
                           <input type="text" value={dnsServer} onChange={(e) => setDnsServer(e.target.value)} className={`w-28 rounded px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-bullet-500 ${isDark ? "bg-neutral-800 border border-neutral-700 text-neutral-300" : "bg-neutral-100 border border-neutral-300 text-neutral-700"}`} placeholder="1.1.1.1" />
@@ -1627,6 +1679,14 @@ function App() {
                           {profiles.map((p) => (<option key={p.id} value={p.id}>{p.name}</option>))}
                         </select>
                       </div>
+                      <button onClick={() => setSshForm({ ...sshForm, auto_start: !sshForm.auto_start })} className={`w-full flex items-center gap-3 rounded-lg px-3 py-2 transition-colors text-left ${isDark ? "bg-neutral-800 hover:bg-neutral-750" : "bg-neutral-100 hover:bg-neutral-200"}`}>
+                        <div className="flex-1 min-w-0">
+                          <p className={`text-sm ${isDark ? "text-neutral-200" : "text-neutral-800"}`}>{t("autoStartTunnel")}</p>
+                        </div>
+                        <div className={`w-8 h-4 rounded-full relative transition-colors ${sshForm.auto_start ? "bg-bullet-600" : isDark ? "bg-neutral-700" : "bg-neutral-300"}`}>
+                          <div className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-transform ${sshForm.auto_start ? "translate-x-4" : "translate-x-0.5"}`} />
+                        </div>
+                      </button>
                     </div>
                     <GreenBtn onClick={addSshTunnel}>{t("saveTunnel")}</GreenBtn>
                   </div>
@@ -1811,6 +1871,22 @@ function App() {
                         <div className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-transform ${settings.allow_lan !== "false" ? "translate-x-4" : "translate-x-0.5"}`} />
                       </div>
                     </button>
+                    <button onClick={async () => {
+                      const next = settings.dns_auto_protect === "true" ? "false" : "true";
+                      try {
+                        await invoke("set_setting", { key: "dns_auto_protect", value: next });
+                        setSettings((prev) => ({ ...prev, dns_auto_protect: next }));
+                      } catch { /* ignore */ }
+                    }} className={`w-full flex items-center gap-3 rounded-lg px-3 py-2 transition-colors text-left ${isDark ? "bg-neutral-800 hover:bg-neutral-750" : "bg-neutral-100 hover:bg-neutral-200"}`}>
+                      <div className={`${settings.dns_auto_protect === "true" ? "text-bullet-400" : isDark ? "text-neutral-500" : "text-neutral-600"}`}><Globe className="w-3.5 h-3.5" /></div>
+                      <div className="flex-1 min-w-0">
+                        <p className={`text-sm ${isDark ? "text-neutral-200" : "text-neutral-800"}`}>{t("dnsAutoProtect")}</p>
+                        <p className={`text-[10px] ${isDark ? "text-neutral-500" : "text-neutral-600"}`}>{t("dnsAutoProtectSub")}</p>
+                      </div>
+                      <div className={`w-8 h-4 rounded-full relative transition-colors ${settings.dns_auto_protect === "true" ? "bg-bullet-600" : isDark ? "bg-neutral-700" : "bg-neutral-300"}`}>
+                        <div className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-transform ${settings.dns_auto_protect === "true" ? "translate-x-4" : "translate-x-0.5"}`} />
+                      </div>
+                    </button>
                   </div>
                 </div>
                 {/* Content Blockers */}
@@ -1826,13 +1902,27 @@ function App() {
                       { key: "block_adult", label: "blockAdult", defaultOn: false },
                     ] as const).map(({ key, label, defaultOn }) => {
                       const isOn = settings[key] !== undefined ? settings[key] === "true" : defaultOn;
+                      const isGambling = key === "block_gambling";
                       return (
                         <button key={key} onClick={async () => {
                           const next = isOn ? "false" : "true";
                           try {
+                            if (isGambling && next === "true") setGamblingUpdating(true);
                             await invoke("set_setting", { key, value: next });
                             const updated = { ...settings, [key]: next };
                             setSettings(updated);
+                            if (isGambling) {
+                              if (next === "true") {
+                                const count = await invoke<number>("gambling_blocklist_enable");
+                                setGamblingDomainCount(count);
+                                addLog(`[HOSTS] Gambling blocklist enabled: ${count} domains blocked`);
+                              } else {
+                                await invoke("gambling_blocklist_disable");
+                                setGamblingDomainCount(0);
+                                addLog("[HOSTS] Gambling blocklist disabled");
+                              }
+                              setGamblingUpdating(false);
+                            }
                             if (tunnelState === "connected") {
                               const dns = await invoke<string | null>("get_blocker_dns");
                               if (dns) {
@@ -1843,10 +1933,17 @@ function App() {
                                 addLog("[DNS] Content blockers disabled, using profile DNS");
                               }
                             }
-                          } catch { /* ignore */ }
+                          } catch {
+                            if (isGambling) setGamblingUpdating(false);
+                          }
                         }} className={`w-full flex items-center gap-3 rounded-lg px-3 py-2 transition-colors text-left ${isDark ? "bg-neutral-800 hover:bg-neutral-750" : "bg-neutral-100 hover:bg-neutral-200"}`}>
                           <div className="flex-1 min-w-0">
                             <p className={`text-sm ${isDark ? "text-neutral-200" : "text-neutral-800"}`}>{t(label)}</p>
+                            {isGambling && isOn && (
+                              <p className={`text-xs mt-0.5 ${isDark ? "text-neutral-500" : "text-neutral-400"}`}>
+                                {gamblingUpdating ? t("gamblingUpdating") : gamblingDomainCount > 0 ? t("gamblingDomains", { count: gamblingDomainCount.toLocaleString() }) : null}
+                              </p>
+                            )}
                           </div>
                           <div className={`w-8 h-4 rounded-full relative transition-colors ${isOn ? "bg-bullet-600" : isDark ? "bg-neutral-700" : "bg-neutral-300"}`}>
                             <div className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-transform ${isOn ? "translate-x-4" : "translate-x-0.5"}`} />
