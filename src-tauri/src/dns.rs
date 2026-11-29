@@ -61,6 +61,8 @@ pub fn is_active() -> bool {
 }
 
 pub fn protect(dns_server: &str) -> Result<(), String> {
+    flush_dns_nat_rules();
+
     let p = permissions::priv_cmd();
     let dst = format!("{}:53", dns_server);
 
@@ -112,60 +114,47 @@ pub fn protect(dns_server: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn restore() -> Result<(), String> {
+/// Remove ALL port-53 DNAT/REDIRECT rules from nat OUTPUT, regardless
+/// of which DNS server they point to. Prevents stale rules from prior sessions.
+fn flush_dns_nat_rules() {
     let p = permissions::priv_cmd();
-
-    let server = fs::read_to_string(marker_path()).unwrap_or_default();
-    let server = server.trim();
-
-    if !server.is_empty() {
-        let dst = format!("{}:53", server);
-
-        let _ = run(
-            p,
-            &[
-                "iptables",
-                "-t",
-                "nat",
-                "-D",
-                "OUTPUT",
-                "-p",
-                "udp",
-                "--dport",
-                "53",
-                "!",
-                "-d",
-                server,
-                "-j",
-                "DNAT",
-                "--to-destination",
-                &dst,
-            ],
-        );
-
-        let _ = run(
-            p,
-            &[
-                "iptables",
-                "-t",
-                "nat",
-                "-D",
-                "OUTPUT",
-                "-p",
-                "tcp",
-                "--dport",
-                "53",
-                "!",
-                "-d",
-                server,
-                "-j",
-                "DNAT",
-                "--to-destination",
-                &dst,
-            ],
-        );
+    let output = Command::new(p)
+        .args([
+            "iptables",
+            "-t",
+            "nat",
+            "-L",
+            "OUTPUT",
+            "--line-numbers",
+            "-n",
+        ])
+        .output();
+    let stdout = match output {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+        _ => return,
+    };
+    let mut lines_to_delete: Vec<u32> = Vec::new();
+    for line in stdout.lines() {
+        let is_dns_rule =
+            line.contains("dpt:53") && (line.contains("DNAT") || line.contains("REDIRECT"));
+        if is_dns_rule {
+            if let Some(num_str) = line.split_whitespace().next() {
+                if let Ok(num) = num_str.parse::<u32>() {
+                    lines_to_delete.push(num);
+                }
+            }
+        }
     }
+    lines_to_delete.sort_unstable_by(|a, b| b.cmp(a));
+    for num in &lines_to_delete {
+        let _ = Command::new(p)
+            .args(["iptables", "-t", "nat", "-D", "OUTPUT", &num.to_string()])
+            .output();
+    }
+}
 
+pub fn restore() -> Result<(), String> {
+    flush_dns_nat_rules();
     fs::remove_file(marker_path()).ok();
     Ok(())
 }
