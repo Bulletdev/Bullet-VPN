@@ -1,12 +1,14 @@
 use crate::permissions;
 use std::fs;
 use std::net::UdpSocket;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 const DOH_LISTEN_PORT: u16 = 5353;
 
@@ -195,12 +197,11 @@ fn write_secure(path: &PathBuf, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(path)
         .and_then(|mut f| {
             use std::io::Write;
             f.write_all(content.as_bytes())
