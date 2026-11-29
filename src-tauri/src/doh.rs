@@ -1,6 +1,7 @@
 use crate::permissions;
 use std::fs;
 use std::net::UdpSocket;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,39 +37,42 @@ pub fn start_proxy() -> Result<(), String> {
 
     thread::spawn(move || {
         eprintln!("[DoH] proxy started on 127.0.0.1:{}", DOH_LISTEN_PORT);
-        let mut buf = [0u8; 4096];
-
-        while !DOH_STOP.load(Ordering::SeqCst) {
-            let (len, src) = match socket.recv_from(&mut buf) {
-                Ok(r) => r,
-                Err(ref e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    continue
-                }
-                Err(_) => continue,
-            };
-
-            let query = buf[..len].to_vec();
-            let sock = match socket.try_clone() {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-
-            thread::spawn(move || {
-                if let Some(response) = doh_query(&query) {
-                    let _ = sock.send_to(&response, src);
-                }
-            });
-        }
-
+        proxy_loop(&socket);
         DOH_RUNNING.store(false, Ordering::SeqCst);
         eprintln!("[DoH] proxy stopped");
     });
 
     thread::sleep(Duration::from_millis(100));
     Ok(())
+}
+
+fn proxy_loop(socket: &UdpSocket) {
+    let mut buf = [0u8; 4096];
+
+    while !DOH_STOP.load(Ordering::SeqCst) {
+        let (len, src) = match socket.recv_from(&mut buf) {
+            Ok(r) => r,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue
+            }
+            Err(_) => continue,
+        };
+
+        let query = buf[..len].to_vec();
+        let sock = match socket.try_clone() {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+
+        thread::spawn(move || {
+            if let Some(response) = doh_query(&query) {
+                let _ = sock.send_to(&response, src);
+            }
+        });
+    }
 }
 
 pub fn stop_proxy() {
@@ -178,6 +182,32 @@ fn build_dns_query(domain: &str) -> Vec<u8> {
     buf
 }
 
+// ── Secure temp file helper ────────────────────────────────────────
+
+fn secure_tmp(name: &str) -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_default()
+        .join("bullet-vpn")
+        .join(name)
+}
+
+fn write_secure(path: &PathBuf, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(content.as_bytes())
+        })
+        .map_err(|e| e.to_string())
+}
+
 // ── systemd-resolved DoT ───────────────────────────────────────────
 
 const RESOLVED_CONF_DIR: &str = "/etc/systemd/resolved.conf.d";
@@ -202,8 +232,8 @@ DNS=1.1.1.1#cloudflare-dns.com 1.0.0.1#cloudflare-dns.com 8.8.8.8#dns.google 8.8
 DNSOverTLS=yes\n\
 Domains=~.\n";
 
-    let tmp = std::env::temp_dir().join("bullet-vpn-resolved.conf");
-    fs::write(&tmp, conf).map_err(|e| e.to_string())?;
+    let tmp = secure_tmp(".tmp-resolved.conf");
+    write_secure(&tmp, conf)?;
 
     let script = format!(
         "mkdir -p '{}' && cp '{}' '{}' && systemctl restart systemd-resolved 2>/dev/null || true",
@@ -274,8 +304,8 @@ pub fn force_resolv_conf(nameserver: &str) -> Result<(), String> {
         "# Bullet VPN - DNS protection\nnameserver {}\nnameserver 1.0.0.1\noptions edns0 timeout:2 attempts:3\n",
         nameserver
     );
-    let tmp = std::env::temp_dir().join("bullet-vpn-resolv.conf");
-    fs::write(&tmp, &content).map_err(|e| e.to_string())?;
+    let tmp = secure_tmp(".tmp-resolv.conf");
+    write_secure(&tmp, &content)?;
 
     let script = format!(
         "chattr -i /etc/resolv.conf 2>/dev/null; cp '{}' /etc/resolv.conf",
@@ -304,8 +334,8 @@ pub fn restore_resolv_conf() -> Result<(), String> {
 
     let p = permissions::priv_cmd();
     let content = fs::read_to_string(&backup).map_err(|e| e.to_string())?;
-    let tmp = std::env::temp_dir().join("bullet-vpn-resolv-restore.conf");
-    fs::write(&tmp, &content).map_err(|e| e.to_string())?;
+    let tmp = secure_tmp(".tmp-resolv-restore.conf");
+    write_secure(&tmp, &content)?;
 
     let script = format!(
         "chattr -i /etc/resolv.conf 2>/dev/null; cp '{}' /etc/resolv.conf",

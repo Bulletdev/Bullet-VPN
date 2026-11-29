@@ -705,7 +705,9 @@ function App() {
         } else if (tunnelState !== "disconnecting") {
           setTunnelState("connected");
         }
-        invoke<string>("get_dns_protection_level").then(setDnsLevel).catch(() => {});
+        invoke<string>("get_dns_protection_level").then(setDnsLevel).catch((e) => {
+          console.debug("dns level query failed:", e);
+        });
       } else {
         setWgStatus(null);
         if (tunnelState === "connected") {
