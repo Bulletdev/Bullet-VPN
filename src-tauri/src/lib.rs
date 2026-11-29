@@ -333,7 +333,9 @@ struct ConnectionStatus {
 fn get_status(state: State<AppState>) -> Result<Option<ConnectionStatus>, String> {
     let wg_active = state.active_interface.lock().map_err(|e| e.to_string())?;
     if let Some(iface) = wg_active.as_deref() {
-        if let Some(st) = wireguard::detailed_status(iface) {
+        // Use non-privileged status (reads /proc/net/dev) to avoid sudo
+        // blocking the UI thread on every 2s poll cycle
+        if let Some(st) = wireguard::status(iface) {
             return Ok(Some(ConnectionStatus {
                 connected: st.connected,
                 vpn_type: "wireguard".to_string(),
@@ -813,6 +815,11 @@ fn fetch_release_json() -> Result<String, String> {
 }
 
 #[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
 fn check_update() -> Result<UpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let body = fetch_release_json()?;
@@ -975,7 +982,7 @@ pub fn run() {
             active_profile_id: Mutex::new(None),
         })
         .setup(|app| {
-            let label = MenuItem::with_id(app, "label", "Bullet VPN v3.2.3", false, None::<&str>)?;
+            let label = MenuItem::with_id(app, "label", "Bullet VPN v3.2.4", false, None::<&str>)?;
             let show = MenuItem::with_id(app, "show", "Mostrar", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&label, &show, &quit])?;
@@ -1091,6 +1098,7 @@ pub fn run() {
             enable_connection_guard,
             disable_connection_guard,
             connection_guard_status,
+            get_app_version,
             check_update,
             self_update,
             generate_diagnostic_report,
