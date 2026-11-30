@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, createContext, useContext } from "react";
+import { useState, useEffect, useCallback, useRef, createContext, useContext, memo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -691,14 +691,15 @@ function App() {
     if (pingRunningRef.current) return;
     pingRunningRef.current = true;
     try {
+      const results: Record<string, number | null> = {};
       await Promise.all(profiles.map(async (p) => {
         try {
-          const ms = await invoke<number>("ping_profile_endpoint", { endpoint: p.endpoint });
-          setProfileLatency((prev) => ({ ...prev, [p.id]: ms }));
+          results[p.id] = await invoke<number>("ping_profile_endpoint", { endpoint: p.endpoint });
         } catch {
-          setProfileLatency((prev) => ({ ...prev, [p.id]: null }));
+          results[p.id] = null;
         }
       }));
+      setProfileLatency((prev) => ({ ...prev, ...results }));
     } finally {
       pingRunningRef.current = false;
     }
@@ -722,7 +723,7 @@ function App() {
           if (fallbackTimer.current) clearTimeout(fallbackTimer.current);
           setTunnelState("connected");
           addLog(t("logTunnelActive"));
-        } else if (ts !== "disconnecting") {
+        } else if (ts !== "connected" && ts !== "disconnecting") {
           setTunnelState("connected");
         }
       } else {
@@ -808,6 +809,21 @@ function App() {
     const interval = setInterval(pingProfiles, 10000);
     return () => clearInterval(interval);
   }, [profiles, pingProfiles]);
+
+  useEffect(() => {
+    if (sshTunnels.length === 0) return;
+    const interval = setInterval(async () => {
+      const running: Record<string, boolean> = {};
+      for (const tun of sshTunnels) {
+        running[tun.id] = await invoke<boolean>("check_ssh_tunnel", { tunnelId: tun.id });
+      }
+      setSshRunning((prev) => {
+        const changed = sshTunnels.some((t) => prev[t.id] !== running[t.id]);
+        return changed ? running : prev;
+      });
+    }, 5000);
+    return () => clearInterval(interval);
+  }, [sshTunnels]);
 
   useEffect(() => {
     const unlisten = listen<string>("update-progress", (e) => {
@@ -2107,14 +2123,14 @@ function IconBtn({ onClick, disabled, title, className = "", children }: { onCli
   );
 }
 
-function NavBtn({ active, onClick, title, children }: { active: boolean; onClick: () => void; title: string; children: React.ReactNode }) {
+const NavBtn = memo(function NavBtn({ active, onClick, title, children }: { active: boolean; onClick: () => void; title: string; children: React.ReactNode }) {
   const isDark = useContext(ThemeCtx);
   return (
     <button onClick={onClick} className={`p-1.5 rounded transition-colors ${active ? (isDark ? "bg-neutral-800 text-bullet-400" : "bg-neutral-200 text-bullet-600") : (isDark ? "text-neutral-500 hover:text-neutral-300 hover:bg-neutral-800/50" : "text-neutral-600 hover:text-neutral-900 hover:bg-neutral-200/50")}`} title={title}>{children}</button>
   );
-}
+});
 
-function Toggle({ icon, label, sublabel, active, onClick }: { icon: React.ReactNode; label: string; sublabel: string; active: boolean; onClick: () => void }) {
+const Toggle = memo(function Toggle({ icon, label, sublabel, active, onClick }: { icon: React.ReactNode; label: string; sublabel: string; active: boolean; onClick: () => void }) {
   const isDark = useContext(ThemeCtx);
   return (
     <button onClick={onClick} className={`w-full flex items-center gap-3 rounded-lg px-3 py-2 transition-colors text-left ${isDark ? "bg-neutral-800 hover:bg-neutral-750" : "bg-neutral-100 hover:bg-neutral-200"}`}>
@@ -2128,9 +2144,9 @@ function Toggle({ icon, label, sublabel, active, onClick }: { icon: React.ReactN
       </div>
     </button>
   );
-}
+});
 
-function LogPanel({ logs, onClear }: { logs: string[]; onClear: () => void }) {
+const LogPanel = memo(function LogPanel({ logs, onClear }: { logs: string[]; onClear: () => void }) {
   const isDark = useContext(ThemeCtx);
   const t = useContext(I18nCtx);
   return (
@@ -2144,6 +2160,6 @@ function LogPanel({ logs, onClear }: { logs: string[]; onClear: () => void }) {
       </div>
     </div>
   );
-}
+});
 
 export default App;
