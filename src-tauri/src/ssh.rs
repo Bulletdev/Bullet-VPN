@@ -143,7 +143,14 @@ pub fn is_running(tunnel_id: &str) -> bool {
 
     if let Ok(pid_str) = fs::read_to_string(&pid_file) {
         if let Ok(pid) = pid_str.trim().parse::<u32>() {
-            return PathBuf::from(format!("/proc/{}", pid)).exists();
+            let cmdline = format!("/proc/{}/cmdline", pid);
+            if let Ok(data) = fs::read_to_string(&cmdline) {
+                if data.contains("ssh") {
+                    return true;
+                }
+            }
+            fs::remove_file(&pid_file).ok();
+            return false;
         }
     }
     false
