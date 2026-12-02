@@ -982,7 +982,7 @@ pub fn run() {
             active_profile_id: Mutex::new(None),
         })
         .setup(|app| {
-            let label = MenuItem::with_id(app, "label", "Bullet VPN v3.2.5", false, None::<&str>)?;
+            let label = MenuItem::with_id(app, "label", "Bullet VPN v3.2.6", false, None::<&str>)?;
             let show = MenuItem::with_id(app, "show", "Mostrar", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&label, &show, &quit])?;
