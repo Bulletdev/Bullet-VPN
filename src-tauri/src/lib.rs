@@ -1057,7 +1057,11 @@ pub fn run() {
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
                 .join("bullet-vpn")
                 .join("interfaces");
-            for entry in std::fs::read_dir("/sys/class/net").into_iter().flatten().flatten() {
+            for entry in std::fs::read_dir("/sys/class/net")
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
                 let name = entry.file_name().to_string_lossy().to_string();
                 if name.starts_with("bvpn-") {
                     let conf = iface_conf_dir.join(format!("{}.conf", &name));
