@@ -1064,7 +1064,7 @@ pub fn run() {
             {
                 let name = entry.file_name().to_string_lossy().to_string();
                 if name.starts_with("bvpn-") {
-                    let conf = iface_conf_dir.join(format!("{}.conf", &name));
+                    let conf = iface_conf_dir.join(format!("{}.conf", name));
                     if conf.exists() {
                         let _ = std::process::Command::new(permissions::priv_cmd())
                             .args(["wg-quick", "down", &conf.to_string_lossy()])
