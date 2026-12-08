@@ -861,7 +861,7 @@ function App() {
       addLog(t("logConnected"));
       await checkStatus();
 
-      for (const tun of sshTunnels.filter((t) => t.auto_start)) {
+      for (const tun of sshTunnels.filter((t) => t.auto_start && (!t.profile_id || t.profile_id === selectedProfile))) {
         try {
           const pid = await invoke<number>("start_ssh_tunnel", { tunnelId: tun.id });
           setSshRunning((prev) => ({ ...prev, [tun.id]: true }));
@@ -1016,7 +1016,7 @@ function App() {
 
     const privateKey = parsed["[Interface]PrivateKey"] || "";
     const pAddress = parsed["[Interface]Address"] || "";
-    const confDns = parsed["[Interface]DNS"] || "1.1.1.1";
+    const confDns = parsed["[Interface]DNS"] || "";
     const pubkey = parsed["[Peer]PublicKey"] || "";
     const ep = parsed["[Peer]Endpoint"] || "";
     const allowedIPs = parsed["[Peer]AllowedIPs"] || "0.0.0.0/0";

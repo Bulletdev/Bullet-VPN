@@ -201,29 +201,35 @@ fn connect(state: State<AppState>, profile_id: String, _allow_lan: bool) -> Resu
         *ap = Some(profile_id.clone());
     }
 
-    // Apply cascading DNS protection (iptables -> DoH proxy -> systemd-resolved)
-    let blocker = {
-        let ads = state.db.get_setting("block_ads").as_deref() == Some("true");
-        let trackers = state.db.get_setting("block_trackers").as_deref() == Some("true");
-        let malware = state.db.get_setting("block_malware").as_deref() == Some("true");
-        let gambling = state.db.get_setting("block_gambling").as_deref() == Some("true");
-        let social = state.db.get_setting("block_social").as_deref() == Some("true");
-        let adult = state.db.get_setting("block_adult").as_deref() == Some("true");
-        dns::blocker_dns(ads, trackers, malware, gambling, social, adult)
-    };
-    let has_content_blocker = blocker.is_some();
-    let dns_target = blocker.or_else(|| {
-        if state.db.get_setting("dns_auto_protect").as_deref() == Some("true") {
-            Some("1.1.1.1".to_string())
-        } else {
-            None
+    // Apply cascading DNS protection only when profile has DNS configured.
+    // Lab/split-tunnel profiles (no DNS) skip all DNS protection to avoid
+    // breaking system resolution with iptables rules.
+    if !profile.dns.is_empty() {
+        let blocker = {
+            let ads = state.db.get_setting("block_ads").as_deref() == Some("true");
+            let trackers = state.db.get_setting("block_trackers").as_deref() == Some("true");
+            let malware = state.db.get_setting("block_malware").as_deref() == Some("true");
+            let gambling = state.db.get_setting("block_gambling").as_deref() == Some("true");
+            let social = state.db.get_setting("block_social").as_deref() == Some("true");
+            let adult = state.db.get_setting("block_adult").as_deref() == Some("true");
+            dns::blocker_dns(ads, trackers, malware, gambling, social, adult)
+        };
+        let has_content_blocker = blocker.is_some();
+        let dns_target = blocker.or_else(|| {
+            if state.db.get_setting("dns_auto_protect").as_deref() == Some("true") {
+                Some("1.1.1.1".to_string())
+            } else {
+                None
+            }
+        });
+        if let Some(dns_server) = dns_target {
+            match dns::protect_cascading(&dns_server, has_content_blocker) {
+                Ok(level) => eprintln!("[DNS] protection active: {:?}", level),
+                Err(e) => eprintln!("[DNS] cascading protection failed: {}", e),
+            }
         }
-    });
-    if let Some(dns_server) = dns_target {
-        match dns::protect_cascading(&dns_server, has_content_blocker) {
-            Ok(level) => eprintln!("[DNS] protection active: {:?}", level),
-            Err(e) => eprintln!("[DNS] cascading protection failed: {}", e),
-        }
+    } else {
+        eprintln!("[DNS] skipped - split-tunnel profile (no DNS)");
     }
 
     // Auto-start SSH tunnels linked to this profile
@@ -242,9 +248,12 @@ fn connect(state: State<AppState>, profile_id: String, _allow_lan: bool) -> Resu
     Ok(())
 }
 
-fn auto_start_tunnels(state: &AppState, _profile_id: &str) {
+fn auto_start_tunnels(state: &AppState, profile_id: &str) {
     let tunnels = state.db.list_ssh_tunnels();
     for tunnel in &tunnels {
+        if !tunnel.profile_id.is_empty() && tunnel.profile_id != profile_id {
+            continue;
+        }
         if ssh::is_running(&tunnel.id) {
             continue;
         }
@@ -254,9 +263,12 @@ fn auto_start_tunnels(state: &AppState, _profile_id: &str) {
     }
 }
 
-fn auto_stop_tunnels(state: &AppState, _profile_id: &str) {
+fn auto_stop_tunnels(state: &AppState, profile_id: &str) {
     let tunnels = state.db.list_ssh_tunnels();
     for tunnel in &tunnels {
+        if !tunnel.profile_id.is_empty() && tunnel.profile_id != profile_id {
+            continue;
+        }
         if !ssh::is_running(&tunnel.id) {
             continue;
         }
@@ -997,6 +1009,18 @@ pub fn run() {
                         }
                     }
                     "quit" => {
+                        let state: State<AppState> = app.state();
+                        if let Ok(iface) = state.active_interface.lock() {
+                            if let Some(name) = iface.as_deref() {
+                                let _ = wireguard::down(name);
+                            }
+                        }
+                        if let Ok(ovpn) = state.active_ovpn.lock() {
+                            if let Some(id) = ovpn.as_deref() {
+                                let _ = openvpn::down(id);
+                            }
+                        }
+                        let _ = dns::restore();
                         app.exit(0);
                     }
                     _ => {}
@@ -1026,6 +1050,32 @@ pub fn run() {
                         let _ = w.hide();
                     }
                 });
+            }
+
+            // Clean up orphaned bvpn interfaces from prior crash/kill
+            let iface_conf_dir = dirs::config_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join("bullet-vpn")
+                .join("interfaces");
+            for entry in std::fs::read_dir("/sys/class/net")
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("bvpn-") {
+                    let conf = iface_conf_dir.join(format!("{}.conf", name));
+                    if conf.exists() {
+                        let _ = std::process::Command::new(permissions::priv_cmd())
+                            .args(["wg-quick", "down", &conf.to_string_lossy()])
+                            .output();
+                    } else {
+                        let _ = std::process::Command::new(permissions::priv_cmd())
+                            .args(["ip", "link", "delete", "dev", &name])
+                            .output();
+                    }
+                    eprintln!("[CLEANUP] removed orphan interface {}", name);
+                }
             }
 
             // Auto-connect on startup if configured
