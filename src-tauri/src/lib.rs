@@ -1052,7 +1052,7 @@ pub fn run() {
                 });
             }
 
-            // Clean up orphaned bvpn interfaces from prior crash/kill
+            // Clean up orphaned bvpn interfaces and nftables from prior crash/kill
             let iface_conf_dir = dirs::config_dir()
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
                 .join("bullet-vpn")
@@ -1075,6 +1075,26 @@ pub fn run() {
                             .output();
                     }
                     eprintln!("[CLEANUP] removed orphan interface {}", name);
+                }
+            }
+            // Clean up orphaned wg-quick nftables tables (left by crashed sessions)
+            if let Ok(output) = std::process::Command::new("nft")
+                .args(["list", "tables"])
+                .output()
+            {
+                let tables = String::from_utf8_lossy(&output.stdout);
+                for line in tables.lines() {
+                    if line.contains("wg-quick-bvpn-") {
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        if parts.len() >= 3 {
+                            let family = parts[1];
+                            let table_name = parts[2];
+                            let _ = std::process::Command::new(permissions::priv_cmd())
+                                .args(["nft", "delete", "table", family, table_name])
+                                .output();
+                            eprintln!("[CLEANUP] removed orphan nftables {}", line.trim());
+                        }
+                    }
                 }
             }
 
