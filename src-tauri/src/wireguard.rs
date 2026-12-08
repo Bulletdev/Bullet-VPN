@@ -28,19 +28,19 @@ pub fn write_config(iface_name: &str, profile: &Profile) -> Result<PathBuf, Stri
         format!("PresharedKey = {}\n", profile.preshared_key)
     };
 
-    // Force full tunnel if profile AllowedIPs doesn't include 0.0.0.0/0
-    let allowed_ips = if profile.allowed_ips.contains("0.0.0.0/0") {
-        profile.allowed_ips.clone()
+    let allowed_ips = profile.allowed_ips.clone();
+
+    let dns_line = if profile.dns.is_empty() {
+        String::new()
     } else {
-        "0.0.0.0/0, ::/0".to_string()
+        format!("DNS = {}\n", profile.dns)
     };
 
     let config = format!(
         "[Interface]
 PrivateKey = {}
 Address = {}
-DNS = {}
-{}
+{}{}
 [Peer]
 PublicKey = {}
 {}Endpoint = {}
@@ -49,7 +49,7 @@ PersistentKeepalive = 25
 ",
         profile.private_key,
         profile.address,
-        profile.dns,
+        dns_line,
         mtu_line,
         profile.server_pubkey,
         psk_line,
