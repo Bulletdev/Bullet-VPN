@@ -66,6 +66,10 @@ jobs:
           sed -i.bak 's/^version = ".*"/version = "'"$VERSION"'"/' src-tauri/Cargo.toml
           rm -f src-tauri/Cargo.toml.bak
 
+      - name: Clean old bundles
+        shell: bash
+        run: rm -rf src-tauri/target/release/bundle
+
       - name: Install deps
         run: npm ci
 
